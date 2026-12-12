@@ -3,14 +3,16 @@ import static_ffmpeg
 static_ffmpeg.add_paths()
 
 import os
-import shutil
-import tempfile
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from peft import PeftModel
 from contextlib import asynccontextmanager
+from typing import Optional
+from transformers.pipelines.audio_utils import ffmpeg_read
+
+from asr import PazaASR
 
 
 # CONFIGURATION & STATE MANIFEST
@@ -24,6 +26,9 @@ NLLB_LANG_TAGS = {
     "ki": "kik_Latn",
     "kln": "kln_Latn"
 }
+
+# Paza language codes -> NLLB adapter codes (only these can be translated)
+ASR_TO_NLLB = {"kik": "ki", "sw": "sw", "en": "en", "kln": "kln"}
 
 # Persistent shared system RAM/VRAM containers
 ml_models = {}
@@ -40,9 +45,19 @@ async def lifespan(app: FastAPI):
     
     try:
         # Load NLLB Model & Tokenizer
-        tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL_NAME)
-        base_model = AutoModelForSeq2SeqLM.from_pretrained(BASE_MODEL_NAME)
-        model = PeftModel.from_pretrained(base_model, FINAL_ADAPTER_PATH)
+        # FINAL_ADAPTER_PATH may hold a LoRA adapter (adapter_config.json) or a fully merged model;
+        # MCAA1-MSU/mcaaiNLLB is currently published as a merged model.
+        from huggingface_hub import file_exists
+        is_adapter = (os.path.isfile(os.path.join(FINAL_ADAPTER_PATH, "adapter_config.json"))
+                      or (not os.path.isdir(FINAL_ADAPTER_PATH)
+                          and file_exists(FINAL_ADAPTER_PATH, "adapter_config.json")))
+        if is_adapter:
+            tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL_NAME)
+            base_model = AutoModelForSeq2SeqLM.from_pretrained(BASE_MODEL_NAME)
+            model = PeftModel.from_pretrained(base_model, FINAL_ADAPTER_PATH)
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(FINAL_ADAPTER_PATH)
+            model = AutoModelForSeq2SeqLM.from_pretrained(FINAL_ADAPTER_PATH)
         model.eval()
         model.to(device)
         
@@ -52,18 +67,9 @@ async def lifespan(app: FastAPI):
         ml_models["device"] = device
         print("✅ Core translation architectures successfully loaded.")
         
-        # Load Whisper ASR model
-        print("🎙️ Loading Whisper ASR model (microsoft/paza-whisper-large-v3-turbo)...")
-        from transformers import pipeline
-        torch_dtype = torch.float16 if torch.cuda.is_available() else torch.float32
-        device_str = "cuda:0" if torch.cuda.is_available() else "cpu"
-        asr_pipeline = pipeline(
-            "automatic-speech-recognition",
-            model=ASR_MODEL_NAME,
-            torch_dtype=torch_dtype,
-            device=device_str
-        )
-        ml_models["asr_pipeline"] = asr_pipeline
+        # Load Paza Whisper ASR (custom decoding: see asr.py for why the HF pipeline is not used)
+        print(f"🎙️ Loading Whisper ASR model ({ASR_MODEL_NAME})...")
+        ml_models["asr"] = PazaASR(ASR_MODEL_NAME, device=device)
         print("✅ Whisper ASR model successfully loaded.")
         
         print("✅ All model pipelines online.")
@@ -116,7 +122,7 @@ def translate_text(text: str, src_lang: str, tgt_lang: str) -> str:
 
 # Initialize FastAPI App
 app = FastAPI(
-    title="AfriNLLB Multilingual Translation Matrix API",
+    title="AgriTranslate AI - ASR MT API",
     description="High-performance API engine serving fine-tuned LoRA translation matrices for Kenyan Languages.",
     version="1.0.0",
     lifespan=lifespan
@@ -166,125 +172,86 @@ async def health_check():
     return {"status": "healthy", "gpu_active": torch.cuda.is_available()}
 # API ENDPOINTS FOR AUDIO TRANSCRIPTION & TRANSLATION
 
+def _run_asr(file: UploadFile, language_choice: str) -> dict:
+    """Decode the upload with ffmpeg (16 kHz mono) and transcribe it with Paza."""
+    asr = ml_models.get("asr")
+    if not asr:
+        raise HTTPException(status_code=503, detail="Whisper ASR model is not loaded.")
+    audio_bytes = file.file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio upload.")
+    try:
+        wav = ffmpeg_read(audio_bytes, 16000)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not decode audio: {e}")
+    try:
+        result = asr.transcribe(wav, language_choice)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    print(f"📝 [{result['language']}] {result['text']}  warnings={result['warnings']}")
+    return result
+
+
 @app.post("/transcribe")
 async def perform_transcription(
     file: UploadFile = File(...),
     language_choice: str = Form("Auto-detect")
 ):
     """
-    Accepts an audio file upload, transcribes it using Whisper, and returns the transcript.
+    Transcribe an audio upload with Paza Whisper.
+    language_choice: Auto-detect | Kikuyu | Swahili | English | Kalenjin | Dholuo | Somali | Maasai
     """
-    asr_pipeline = ml_models.get("asr_pipeline")
-    if not asr_pipeline:
-        raise HTTPException(status_code=503, detail="Whisper ASR model is not loaded.")
-
-    # Save the uploaded file to a temporary file
-    suffix = os.path.splitext(file.filename)[1] if file.filename else ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        tmp_path = tmp.name
-
+    print(f"🎙️ Transcribing: {file.filename} with language hint: {language_choice}")
     try:
-        print(f"🎙️ Transcribing: {file.filename} with language hint: {language_choice}")
-        
-        generate_kwargs = {
-            "task": "transcribe",
-            "no_repeat_ngram_size": 4
-        }
-        if language_choice == "Swahili":
-            generate_kwargs["language"] = "sw"
-        elif language_choice == "English":
-            generate_kwargs["language"] = "en"
-
-        result = asr_pipeline(
-            tmp_path,
-            generate_kwargs=generate_kwargs,
-            return_timestamps=True
-        )
-        transcript_text = result["text"]
-        
-        # Strip any Whisper special tokens
-        import re
-        transcript_text = re.sub(r"<\|.*?\|>", "", transcript_text).strip()
-        
-        return {"transcript": transcript_text}
+        result = _run_asr(file, language_choice)
+        return {"transcript": result["text"], "detected_language": result["language"],
+                "asr_warnings": result["warnings"]}
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Transcription error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
 
 @app.post("/process-audio")
 async def process_audio_endpoint(
     file: UploadFile = File(...),
-    language_choice: str = Form("Auto-detect")
+    language_choice: str = Form("Auto-detect"),
+    tgt_lang: Optional[str] = Form(None)
 ):
     """
-    Accepts an audio file upload, transcribes it, and dynamically translates the transcript.
-    Matches the original Gradio process_audio workflow.
+    Transcribe an audio upload, then translate the transcript from the spoken language.
+    Default target: English speech -> Swahili, anything else -> English. Override with tgt_lang
+    (en, sw, ki, kln).
     """
-    asr_pipeline = ml_models.get("asr_pipeline")
-    if not asr_pipeline:
-        raise HTTPException(status_code=503, detail="Whisper ASR model is not loaded.")
-
-    # Save the uploaded file to a temporary file
-    suffix = os.path.splitext(file.filename)[1] if file.filename else ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        tmp_path = tmp.name
-
+    print(f"🎙️ Processing Audio: {file.filename} with language hint: {language_choice}")
     try:
-        print(f"🎙️ Processing Audio: {file.filename} with language hint: {language_choice}")
-        
-        generate_kwargs = {
-            "task": "transcribe",
-            "no_repeat_ngram_size": 4
-        }
-        if language_choice == "Swahili":
-            generate_kwargs["language"] = "sw"
-        elif language_choice == "English":
-            generate_kwargs["language"] = "en"
-
-        result = asr_pipeline(
-            tmp_path,
-            generate_kwargs=generate_kwargs,
-            return_timestamps=True
-        )
+        result = _run_asr(file, language_choice)
         transcript_text = result["text"]
-        
-        # Strip any Whisper special tokens
-        import re
-        transcript_text = re.sub(r"<\|.*?\|>", "", transcript_text).strip()
-        
+        base = {"detected_language": result["language"], "asr_warnings": result["warnings"]}
         if not transcript_text:
-            return {"transcript": "Haikupata maneno yoyote.", "translation": ""}
-            
-        print(f"📝 Transcript: {transcript_text}")
-        
-        # Perform dynamic translation based on language detection
-        english_words = {"the", "and", "is", "you", "to", "a", "i", "it", "in", "that", "was", "for", "on", "are", "as", "with", "his", "they", "at"}
-        words = set(transcript_text.lower().split())
-        is_english = len(words.intersection(english_words)) > 0 or language_choice == "English"
-        
-        if is_english:
-            translated_text = translate_text(transcript_text, src_lang="en", tgt_lang="sw")
-            print(f"🇸🇿 Swahili translation: {translated_text}")
+            return {"transcript": "Haikupata maneno yoyote.", "translation": "", **base}
+
+        src_lang = ASR_TO_NLLB.get(result["language"])
+        if src_lang is None:
+            # language the translation adapter does not cover (e.g. Dholuo, Somali, Maasai) or detection failed
+            return {"transcript": transcript_text, "translation": "", **base,
+                    "asr_warnings": base["asr_warnings"] + [f"no_translation_for_{result['language']}"]}
+        tgt_lang = tgt_lang or ("sw" if src_lang == "en" else "en")
+        if tgt_lang == src_lang:
+            translated_text = transcript_text
         else:
-            translated_text = translate_text(transcript_text, src_lang="sw", tgt_lang="en")
-            print(f"🇺🇸 English translation: {translated_text}")
-            
-        return {
-            "transcript": transcript_text,
-            "translation": translated_text
-        }
+            translated_text = translate_text(transcript_text, src_lang=src_lang, tgt_lang=tgt_lang)
+        print(f"🌍 {src_lang}->{tgt_lang}: {translated_text}")
+        return {"transcript": transcript_text, "translation": translated_text,
+                "src_lang": src_lang, "tgt_lang": tgt_lang, **base}
+    except HTTPException:
+        raise
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         print(f"❌ Processing error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Processing failed: {str(e)}")
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
 
 # Mount Gradio UI at the root path of the FastAPI server

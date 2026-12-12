@@ -55,7 +55,7 @@ The application serves a premium, responsive Web UI at the root path (`/`). It i
 2. **Audio Transcription & Translation Tab:**
    - **Microphone Input:** Press the **Record** button to record your voice directly from your device, and click **Stop** when finished.
    - **File Upload:** Alternatively, drag-and-drop or upload an existing audio file (`.wav`, `.mp3`, `.m4a`, etc.).
-   - **Language Hints:** Specify the source language or select `Auto-detect` for Whisper to automatically identify the spoken language.
+   - **Spoken Language:** Select the spoken language (Kikuyu, Swahili, English, Kalenjin) or `Auto-detect` (English/Swahili/Kikuyu only). Selecting it explicitly is more reliable.
    - **Execution:** Click **Submit** to run the pipeline. The system will transcribe the spoken audio and translate it into your chosen target language.
 
 ---
@@ -99,16 +99,21 @@ For integrations with external systems (such as automated SMS networks, agricult
 - **Method:** `POST`
 - **Headers:** `Content-Type: multipart/form-data`
 - **Request Parameters:**
-  - `file` (binary file): The audio file to process.
-  - `src_lang` (string, Form field): The language spoken in the audio (`en`, `sw`, or `auto`).
-  - `tgt_lang` (string, Form field): The language to translate the transcript to (`en`, `sw`, `ki`, `kln`).
+  - `file` (binary file): The audio file to process (any format ffmpeg can decode).
+  - `language_choice` (string, Form field): Spoken language: `Kikuyu`, `Swahili`, `English`, `Kalenjin`, `Dholuo`, `Somali`, `Maasai` or `Auto-detect` (default). Auto-detect only distinguishes English, Swahili and Kikuyu (~93% Kikuyu/Swahili accuracy on test audio); choose the language explicitly when it is known.
+  - `tgt_lang` (string, Form field, optional): Translation target (`en`, `sw`, `ki`, `kln`). Default: English speech → Swahili, anything else → English.
 - **Response Sample:**
   ```json
   {
-    "transcript": "habari za asubuhi",
-    "translation": "good morning"
+    "transcript": "ndimũ ihũthagĩrũo gũthondeka mũtũ wa cũrũ ũrĩa mũigaga tu.",
+    "translation": "Lemons are used to make stored cashew nut.",
+    "src_lang": "ki",
+    "tgt_lang": "en",
+    "detected_language": "kik",
+    "asr_warnings": ["trailing_hallucination_removed"]
   }
   ```
+- **ASR notes:** Paza Whisper rarely stops by itself on short clips and keeps inventing text over the silent padding. `asr.py` cuts every token that Whisper's cross-attention places after the end of the audio, collapses repetition loops, splits long Kikuyu audio into ≤8 s chunks, and converts Kikuyu macron vowels (ī/ū) to standard ĩ/ũ. `asr_warnings` reports when any of this was applied (`possible_hallucination` / `empty` deserve a second look). `/transcribe` takes the same `language_choice` field.
 
 ### 4. Health Check
 - **URL:** `/health`
