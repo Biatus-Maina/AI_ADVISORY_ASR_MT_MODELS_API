@@ -87,9 +87,9 @@ with gr.Blocks(title="Swahili Agric Advisory") as demo:
                 label="Sema au Weka Sauti (Record or Upload Audio)"
             )
             language_choice = gr.Dropdown(
-                choices=["Auto-detect", "Swahili", "English"],
-                value="Auto-detect",
-                label="Target Language Hint"
+                choices=["Swahili", "Kikuyu", "English", "Kalenjin", "Auto-detect"],
+                value="Swahili",
+                label="Spoken Language (Lugha ya Sauti)"
             )
             with gr.Row():
                 submit_btn = gr.Button("Tafsiri (Translate)", variant="primary")
@@ -116,7 +116,7 @@ with gr.Blocks(title="Swahili Agric Advisory") as demo:
         outputs=[transcript_output, translation_output]
     )
     clear_btn.click(
-        fn=lambda: (None, "Auto-detect", "", ""),
+        fn=lambda: (None, "Swahili", "", ""),
         inputs=None,
         outputs=[audio_input, language_choice, transcript_output, translation_output]
     )
